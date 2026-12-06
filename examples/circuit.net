@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Invented example. C2 is deliberately not fitted; this is not a fabricated/tested circuit. -->
+<!-- Invented example: XMPL-4 is not a real part. C2 is deliberately not fitted. -->
 <export version="E">
   <components>
     <comp ref="U1"><value>XMPL-4</value><footprint>Example:XMPL-4</footprint></comp>

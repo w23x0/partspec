@@ -7,17 +7,20 @@ simulator, route a PCB, or claim that all electrical requirements were specified
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, TypeGuard
 
-from kicad_partspec.findings import FAIL, WARN, Finding, failed
-from kicad_partspec.spec import load_spec
-from kicad_partspec.verify import verify_spec
+from kicad_partspec.findings import FAIL, WARN, Finding, failed, overall_status
+from kicad_partspec.pins import check_pin_table, pin_types
 
 
-def _number(value: Any, *, zero: bool = False) -> bool:
+def _number(value: Any, *, zero: bool = False) -> TypeGuard[float]:
     try:
-        return (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-                and (value >= 0 if zero else value > 0))
+        return (
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and (value >= 0 if zero else value > 0)
+        )
     except OverflowError:
         return False
 
@@ -33,12 +36,20 @@ def check_circuit(data: Any) -> dict[str, Any]:
 
     def report() -> dict[str, Any]:
         return {
-            "schema": "partspec.circuit-report/v1", "passed": not failed(findings),
-            "findings": [finding.to_dict() for finding in findings], "requirements": measurements,
-            "coverage": {"connectivity": connectivity_state, "requirements_requested": requested_requirements,
-                         "requirements_evaluated": len(measurements),
-                         "datasheet_quotes": "not_checked", "simulation": "not_run",
-                         "pcb_layout": "not_checked", "physical_validation": "not_run"},
+            "schema": "partspec.circuit-report/v1",
+            "status": overall_status(findings, ran=connectivity_state != "not_run"),
+            "passed": not failed(findings),
+            "findings": [finding.to_dict() for finding in findings],
+            "requirements": measurements,
+            "coverage": {
+                "connectivity": connectivity_state,
+                "requirements_requested": requested_requirements,
+                "requirements_evaluated": len(measurements),
+                "datasheet_quotes": "not_run",
+                "simulation": "not_run",
+                "pcb_layout": "not_run",
+                "physical_validation": "not_run",
+            },
         }
 
     if not isinstance(data, dict) or data.get("schema") != "partspec.circuit/v1":
@@ -46,18 +57,14 @@ def check_circuit(data: Any) -> dict[str, Any]:
         return report()
     parts = data.get("parts", {})
     if not isinstance(parts, dict):
-        error("schema", "parts must map catalog keys to inline PartSpec documents", "parts")
+        error("schema", "parts must map catalog keys to inline pin tables", "parts")
         return report()
     pin_maps: dict[str, dict[str, str]] = {}
     for key, raw in parts.items():
-        issues = verify_spec(raw)
-        for finding in issues:
-            findings.append(Finding(finding.id, finding.status, finding.message,
-                                    path=f"parts.{key}.{finding.path.lstrip('.')}",
-                                    expected=finding.expected, actual=finding.actual))
-        spec, _ = load_spec(raw)
-        if spec is not None and not failed(issues):
-            pin_maps[key] = {pin.number: pin.electrical_type for pin in spec.pins}
+        issues = check_pin_table(raw, f"parts.{key}")
+        findings.extend(issues)
+        if not issues:
+            pin_maps[key] = pin_types(raw)
     components = data.get("components")
     nets = data.get("nets")
     if not isinstance(components, list) or not components or not isinstance(nets, list) or not nets:
@@ -81,7 +88,7 @@ def check_circuit(data: Any) -> dict[str, Any]:
         if kind == "part":
             key = component.get("part")
             if not isinstance(key, str) or key not in pin_maps:
-                error("part_missing", "component.part must name a valid PartSpec in parts", path)
+                error("part_missing", "component.part must name a valid pin table in parts", path)
                 continue
             pins = pin_maps[key]
         elif kind in ("capacitor", "resistor"):
@@ -89,7 +96,9 @@ def check_circuit(data: Any) -> dict[str, Any]:
             if not _number(component.get(quantity), zero=kind == "resistor"):
                 error("value", f"{quantity} must be a finite SI number; do not use strings like 10uF", path)
                 continue
-            if "tolerance" in component and (not _number(component["tolerance"], zero=True) or component["tolerance"] >= 1):
+            if "tolerance" in component and (
+                not _number(component["tolerance"], zero=True) or component["tolerance"] >= 1
+            ):
                 error("tolerance", "tolerance must be a fractional number from 0 inclusive to 1 exclusive", path)
                 continue
             if "rated_voltage_v" in component and not _number(component["rated_voltage_v"]):
@@ -108,25 +117,30 @@ def check_circuit(data: Any) -> dict[str, Any]:
         if not isinstance(net, dict):
             error("schema", "each net must be an object with name and pins", path)
             continue
-        name, pins = net.get("name"), net.get("pins")
+        name, listed = net.get("name"), net.get("pins")
         if not isinstance(name, str) or not name.strip() or name in net_names:
             error("net_name", "net names must be unique non-empty strings", path)
             continue
         net_names.add(name)
-        if not isinstance(pins, list) or not pins:
+        if not isinstance(listed, list) or not listed:
             error("net_pins", "net.pins must be a non-empty list of ref.pin strings", path)
             continue
-        for pin in pins:
+        for pin in listed:
             if not isinstance(pin, str) or pin not in terminals:
-                error("pin_missing", f"unknown terminal {pin!r}; use physical pin numbers from its PartSpec", path)
+                error("pin_missing", f"unknown terminal {pin!r}; use physical pin numbers from its pin table", path)
             elif pin in connections:
                 error("pin_reused", f"{pin} already belongs to net {connections[pin]}; merge the nets explicitly", path)
             elif terminals[pin] == "no_connect":
                 error("no_connect", f"{pin} is a no-connect pin and must not be wired", path)
             else:
                 connections[pin] = name
-        drivers = [pin for pin in pins if isinstance(pin, str) and terminals.get(pin) in ("output", "power_out")
-                   and catalog[pin.split(".", 1)[0]].get("populated", True)]
+        drivers = [
+            pin
+            for pin in listed
+            if isinstance(pin, str)
+            and terminals.get(pin) in ("output", "power_out")
+            and catalog[pin.split(".", 1)[0]].get("populated", True)
+        ]
         if len(set(drivers)) > 1:
             error("driver_conflict", f"net {name} joins multiple driven outputs: {drivers}; check the topology", path)
     unused = data.get("unconnected", {})
@@ -135,7 +149,11 @@ def check_circuit(data: Any) -> dict[str, Any]:
         unused = {}
     for pin, reason in unused.items():
         if pin not in terminals or pin in connections or not isinstance(reason, str) or not reason.strip():
-            error("unconnected", f"{pin}: declare only an existing, unwired pin and explain why it is unused", "unconnected")
+            error(
+                "unconnected",
+                f"{pin}: declare only an existing, unwired pin and explain why it is unused",
+                "unconnected",
+            )
     for pin, kind in terminals.items():
         if pin not in connections and pin not in unused and kind != "no_connect":
             error("unwired", f"{pin} has no net; connect it or document it in unconnected", pin)
@@ -145,8 +163,13 @@ def check_circuit(data: Any) -> dict[str, Any]:
         error("schema", "requirements must be a list", "requirements")
         return report()
     if not requirements:
-        findings.append(Finding("circuit.no_requirements", WARN,
-                                "only connectivity was checked; provide explicit requirements for circuit intent"))
+        findings.append(
+            Finding(
+                "circuit.no_requirements",
+                WARN,
+                "only connectivity was checked; provide explicit requirements for circuit intent",
+            )
+        )
     requested_requirements = len(requirements)
     ids: set[str] = set()
     for index, requirement in enumerate(requirements):
@@ -163,32 +186,57 @@ def check_circuit(data: Any) -> dict[str, Any]:
         expected: Any = None
         passed = False
         if kind in ("same_net", "separate_nets"):
-            pins = requirement.get("pins")
-            if (not isinstance(pins, list) or len(pins) < 2
-                    or any(not isinstance(pin, str) or pin not in connections for pin in pins)
-                    or len(set(pins)) != len(pins)):
+            listed = requirement.get("pins")
+            if (
+                not isinstance(listed, list)
+                or len(listed) < 2
+                or any(not isinstance(pin, str) or pin not in connections for pin in listed)
+                or len(set(listed)) != len(listed)
+            ):
                 error("requirement", "pins must name at least two different connected terminals", path)
                 continue
-            actual = {pin: connections[pin] for pin in pins}
+            actual = {pin: connections[pin] for pin in listed}
             expected = kind
-            passed = len(set(actual.values())) == (1 if kind == "same_net" else len(pins))
+            passed = len(set(actual.values())) == (1 if kind == "same_net" else len(listed))
         elif kind == "capacitance_between":
-            pair, minimum, basis = requirement.get("nets"), requirement.get("min_f"), requirement.get("basis", "minimum")
-            if (not isinstance(pair, list) or len(pair) != 2
-                    or any(not isinstance(net, str) or net not in net_names for net in pair)
-                    or pair[0] == pair[1] or not _number(minimum) or basis not in ("minimum", "nominal")):
-                error("requirement", "provide two different existing nets, positive min_f and basis minimum or nominal", path)
+            pair, minimum, basis = (
+                requirement.get("nets"),
+                requirement.get("min_f"),
+                requirement.get("basis", "minimum"),
+            )
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or any(not isinstance(net, str) or net not in net_names for net in pair)
+                or pair[0] == pair[1]
+                or not _number(minimum)
+                or basis not in ("minimum", "nominal")
+            ):
+                error(
+                    "requirement",
+                    "provide two different existing nets, positive min_f and basis minimum or nominal",
+                    path,
+                )
                 continue
-            candidates = [(ref, component) for ref, component in catalog.items()
-                          if component["kind"] == "capacitor"
-                          and component.get("populated", True)
-                          and {connections.get(ref + ".1"), connections.get(ref + ".2")} == set(pair)]
+            candidates = [
+                (ref, component)
+                for ref, component in catalog.items()
+                if component["kind"] == "capacitor"
+                and component.get("populated", True)
+                and {connections.get(ref + ".1"), connections.get(ref + ".2")} == set(pair)
+            ]
             unknown = [ref for ref, component in candidates if basis == "minimum" and "tolerance" not in component]
             if unknown:
-                error("tolerance_required", f"minimum capacitance needs tolerance for {unknown}; supply it or explicitly request nominal", path)
+                error(
+                    "tolerance_required",
+                    f"minimum capacitance needs tolerance for {unknown}; supply it or explicitly request nominal",
+                    path,
+                )
                 continue
-            total = sum(component["capacitance_f"] * (1 - component["tolerance"] if basis == "minimum" else 1)
-                        for _, component in candidates)
+            total = sum(
+                component["capacitance_f"] * (1 - component["tolerance"] if basis == "minimum" else 1)
+                for _, component in candidates
+            )
             if not _number(total, zero=True):
                 error("value", "combined capacitance exceeds the finite numeric range", path)
                 continue
@@ -201,16 +249,27 @@ def check_circuit(data: Any) -> dict[str, Any]:
                 error("requirement", "provide an existing component ref and positive min_v", path)
                 continue
             if not catalog[ref].get("populated", True):
-                error("unpopulated_required", f"{ref} is not populated; it cannot satisfy a required voltage rating", path)
+                error(
+                    "unpopulated_required", f"{ref} is not populated; it cannot satisfy a required voltage rating", path
+                )
                 continue
             actual = catalog[ref].get("rated_voltage_v")
             expected = {"min_v": minimum}
             passed = _number(actual) and actual >= minimum
         else:
-            error("requirement_kind", f"unsupported requirement kind {kind!r}; use same_net, separate_nets, capacitance_between or voltage_rating", path)
+            error(
+                "requirement_kind",
+                f"unsupported requirement kind {kind!r}; use same_net, separate_nets, capacitance_between or voltage_rating",
+                path,
+            )
             continue
         measurements.append({"id": identifier, "kind": kind, "passed": passed, "actual": actual, "expected": expected})
         if not passed:
-            error("requirement_failed", f"requirement {identifier!r} failed; correct the circuit or the documented requirement", path,
-                  expected=expected, actual=actual)
+            error(
+                "requirement_failed",
+                f"requirement {identifier!r} failed; correct the circuit or the documented requirement",
+                path,
+                expected=expected,
+                actual=actual,
+            )
     return report()

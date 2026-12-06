@@ -1,28 +1,28 @@
-"""Index every PDF page and render bounded batches for visual extraction.
+"""Index every page of a datasheet PDF and render bounded page images.
 
-Poppler text remains the source of quotes. Images and page-selection heuristics
-help a reader find evidence; neither is a claim that a value was verified.
+Helps a reader find a chip's pinout, reference circuit and electrical tables.
+Poppler text remains the source of quotes (see ``quote-check``); images and
+page-selection heuristics are navigation aids, never a claim that a value was
+verified.
 """
 
 from __future__ import annotations
 
-import html
 import math
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote as quote_url
 
 from kicad_partspec.artifacts import artifact_directory, write_json
 from kicad_partspec.verify.quotes import page_texts, sha256_of
 
 _TOPICS = {
     "pinout": r"pin\s*(?:configuration|assignment|description|function|out)|terminal\s+functions",
+    "application": r"typical\s+application|application\s+(?:circuit|information)|reference\s+design",
+    "electrical": r"electrical\s+characteristics|absolute\s+maximum|recommended\s+operating",
     "package": r"package\s*(?:outline|drawing|dimensions|information)|mechanical\s+(?:data|dimensions)",
-    "land_pattern": r"land\s+pattern|recommended\s+(?:pcb|footprint|pad)|example\s+board\s+layout|solder\s+mask",
-    "ordering": r"ordering\s+(?:information|guide)|orderable|package\s+option\s+addendum",
 }
 
 
@@ -32,15 +32,22 @@ def index_pages(texts: list[str], terms: list[str] | None = None) -> list[dict[s
     pages = []
     for number, text in enumerate(texts, 1):
         visible = sum(character.isalnum() for character in text)
-        broken = sum(ord(c) < 32 and c not in "\n\r\t" or c == "\ufffd" for c in text)
+        broken = sum((ord(c) < 32 and c not in "\n\r\t") or c == "\ufffd" for c in text)
         quality = "broken" if broken else "sparse" if visible < 40 else "searchable"
         topics = [name for name, pattern in _TOPICS.items() if re.search(pattern, text, re.IGNORECASE)]
         matches = [term for term in terms if re.search(re.escape(term), text, re.IGNORECASE)]
-        pages.append({
-            "page": number, "text_quality": quality, "text_characters": len(text),
-            "control_or_replacement_characters": broken, "topics": topics, "term_matches": matches,
-            "text_file": f"text/page-{number:04d}.txt", "preview": None,
-        })
+        pages.append(
+            {
+                "page": number,
+                "text_quality": quality,
+                "text_characters": len(text),
+                "control_or_replacement_characters": broken,
+                "topics": topics,
+                "term_matches": matches,
+                "text_file": f"text/page-{number:04d}.txt",
+                "preview": None,
+            }
+        )
     return pages
 
 
@@ -48,10 +55,7 @@ def preview_candidates(pages: list[dict[str, Any]], limit: int) -> list[int]:
     """Reserve space for each evidence category, tail pages and text failures."""
     if limit == 0:
         return []
-    groups = [
-        [p["page"] for p in pages if topic in p["topics"]]
-        for topic in ("pinout", "package", "land_pattern", "ordering")
-    ]
+    groups = [[p["page"] for p in pages if topic in p["topics"]] for topic in _TOPICS]
     groups += [
         [p["page"] for p in pages if p["text_quality"] != "searchable"],
         [p["page"] for p in pages if p["term_matches"]],
@@ -102,9 +106,23 @@ def _render(pdf: Path, page: int, target: Path, dpi: int, crop: list[float] | No
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         result = subprocess.run(
-            ["pdftoppm", "-f", str(page), "-l", str(page), "-singlefile", "-r", str(dpi),
-             "-png", str(pdf), str(target.with_suffix(""))],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False,
+            [
+                "pdftoppm",
+                "-f",
+                str(page),
+                "-l",
+                str(page),
+                "-singlefile",
+                "-r",
+                str(dpi),
+                "-png",
+                str(pdf),
+                str(target.with_suffix("")),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"rendering PDF page {page} timed out; try fewer pages or a lower dpi") from exc
@@ -113,8 +131,12 @@ def _render(pdf: Path, page: int, target: Path, dpi: int, crop: list[float] | No
     if crop is not None:
         with Image.open(target) as original:
             width, height = original.size
-            box = (math.floor(crop[0] * width), math.floor(crop[1] * height),
-                   math.ceil(crop[2] * width), math.ceil(crop[3] * height))
+            box = (
+                math.floor(crop[0] * width),
+                math.floor(crop[1] * height),
+                math.ceil(crop[2] * width),
+                math.ceil(crop[3] * height),
+            )
             cropped = original.crop(box)
         cropped.save(target)
 
@@ -124,7 +146,7 @@ def _contact_sheets(directory: Path, selected: list[int]) -> list[str]:
 
     sheets = []
     for start in range(0, len(selected), 12):
-        batch = selected[start:start + 12]
+        batch = selected[start : start + 12]
         sheet = Image.new("RGB", (960, math.ceil(len(batch) / 4) * 350), "#e9edf2")
         draw = ImageDraw.Draw(sheet)
         for index, number in enumerate(batch):
@@ -137,34 +159,6 @@ def _contact_sheets(directory: Path, selected: list[int]) -> list[str]:
         sheet.save(directory / filename)
         sheets.append(filename)
     return sheets
-
-
-def _gallery(directory: Path, manifest: dict[str, Any]) -> None:
-    cards = []
-    for page in manifest["pages"]:
-        number = page["page"]
-        image = page["preview"]
-        picture = (
-            f'<a href="{quote_url(image, safe="/")}"><img loading="lazy" src="{quote_url(image, safe="/")}" '
-            f'alt="PDF page {number}"></a>' if image else "<p>Preview not rendered.</p>"
-        )
-        labels = ", ".join(page["topics"]) or "No keyword match"
-        cards.append(
-            f'<article><h2>Page {number}</h2>{picture}<p>{html.escape(labels)}</p>'
-            f'<p>Text: {page["text_quality"]}</p><a href="{quote_url(page["text_file"], safe="/")}">Full page text</a></article>'
-        )
-    title = html.escape(Path(manifest["pdf"]).name)
-    document = (
-        '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-        f'<title>{title} — page inventory</title><style>body{{font:16px system-ui;margin:2rem;background:#f5f7fb;'
-        'color:#17243b}}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:1rem}'
-        'article{background:white;padding:1rem;border:1px solid #d5deeb;border-radius:8px}img{width:100%;'
-        'max-height:360px;object-fit:contain}h2{font-size:1.1rem}</style>'
-        f'<h1>{title}</h1><p>All {len(manifest["pages"])} PDF pages are indexed. '
-        'Keyword matches are navigation hints. Unrendered and broken-text pages still need inspection.</p>'
-        f'<main>{"".join(cards)}</main></html>'
-    )
-    (directory / "index.html").write_text(document, encoding="utf-8")
 
 
 def prepare(pdf: Path, out: Path, *, terms: list[str] | None = None, preview_limit: int = 24) -> dict[str, Any]:
@@ -182,41 +176,53 @@ def prepare(pdf: Path, out: Path, *, terms: list[str] | None = None, preview_lim
     if selected:
         _images_available()
     manifest: dict[str, Any] = {
-        "schema": "partspec.evidence/v1", "pdf": str(pdf), "sha256": digest,
-        "page_count": len(pages), "terms": terms or [], "pages": pages,
+        "schema": "partspec.evidence/v1",
+        "pdf": str(pdf),
+        "sha256": digest,
+        "page_count": len(pages),
+        "terms": terms or [],
+        "pages": pages,
         "selection": "heuristic, not evidence of absence on other pages",
     }
     with artifact_directory(out) as staging:
         (staging / "text").mkdir()
-        for page, text in zip(pages, texts):
+        for page, text in zip(pages, texts, strict=False):
             (staging / page["text_file"]).write_text(text, encoding="utf-8")
             if page["page"] in selected:
-                page["preview"] = f'images/page-{page["page"]:04d}.png'
+                page["preview"] = f"images/page-{page['page']:04d}.png"
                 _render(pdf, page["page"], staging / page["preview"], 90)
         manifest["contact_sheets"] = _contact_sheets(staging, selected) if selected else []
         if sha256_of(pdf) != digest:
             raise ValueError("the PDF changed during preparation; retry with a stable copy")
         write_json(staging / "manifest.json", manifest)
-        _gallery(staging, manifest)
     return {
-        "passed": True, "sha256": digest, "page_count": len(pages),
-        "manifest": str(out / "manifest.json"), "gallery": str(out / "index.html"),
+        "passed": True,
+        "sha256": digest,
+        "page_count": len(pages),
+        "manifest": str(out / "manifest.json"),
         "contact_sheets": [str(out / name) for name in manifest["contact_sheets"]],
         "previewed_pages": selected,
         "pages_needing_visual_read": [p["page"] for p in pages if p["text_quality"] != "searchable"],
         "unpreviewed_pages": [p["page"] for p in pages if p["preview"] is None],
-        "next_step": "Inspect contact sheets, then read selected pages at higher resolution; inspect broken-text pages even without keyword matches.",
+        "next_step": "Inspect contact sheets, then read selected pages at higher resolution; inspect broken-text pages "
+        "even without keyword matches.",
     }
 
 
 def read_pages(
-    pdf: Path, pages: str, out: Path, *, dpi: int = 180, crop: list[float] | None = None,
+    pdf: Path,
+    pages: str,
+    out: Path,
+    *,
+    dpi: int = 180,
+    crop: list[float] | None = None,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     if type(dpi) is not int or not 72 <= dpi <= 600:
         raise ValueError("dpi must be an integer from 72 to 600")
     if crop is not None and (
-        not isinstance(crop, list) or len(crop) != 4
+        not isinstance(crop, list)
+        or len(crop) != 4
         or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in crop)
         or not (0 <= crop[0] < crop[2] <= 1 and 0 <= crop[1] < crop[3] <= 1)
     ):
@@ -235,11 +241,17 @@ def read_pages(
             text_file = f"page-{number:04d}.txt"
             _render(pdf, number, staging / image, dpi, crop)
             (staging / text_file).write_text(texts[number - 1], encoding="utf-8")
-            result["pages"].append({
-                "page": number, "image": str(out / image), "text_file": str(out / text_file),
-                "text": texts[number - 1][:8000], "text_truncated": len(texts[number - 1]) > 8000,
-                "text_scope": "full page, including when the image is cropped", "image_region": crop or [0, 0, 1, 1],
-            })
+            result["pages"].append(
+                {
+                    "page": number,
+                    "image": str(out / image),
+                    "text_file": str(out / text_file),
+                    "text": texts[number - 1][:8000],
+                    "text_truncated": len(texts[number - 1]) > 8000,
+                    "text_scope": "full page, including when the image is cropped",
+                    "image_region": crop or [0, 0, 1, 1],
+                }
+            )
         result["contact_sheets"] = [str(out / name) for name in _contact_sheets(staging, selected)]
         if sha256_of(pdf) != digest:
             raise ValueError("the PDF changed while reading; retry with a stable copy")
