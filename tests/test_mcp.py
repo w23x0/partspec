@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -15,9 +14,6 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from kicad_partspec import __version__
-
-CASES = Path(__file__).resolve().parent.parent / "evals" / "cases"
-HAS_KICAD = shutil.which("kicad-cli") is not None
 
 
 def _run(workspace: Path, calls):
@@ -40,136 +36,82 @@ def _payload(result):
     return result.structured_content if result.structured_content is not None else json.loads(result.content[0].text)
 
 
-@pytest.fixture
-def workspace(tmp_path):
-    shutil.copy(CASES / "lm358_soic8" / "spec.gold.json", tmp_path / "lm358.json")
-    return tmp_path
-
-
-def test_server_info_reports_the_package_version(workspace):
+def test_server_lists_the_slim_tool_set_with_honest_annotations(project):
     async def calls(session):
-        return session.initialize_result.server_info
+        return session.initialize_result.server_info, (await session.list_tools()).tools
 
-    info = _run(workspace, calls)
-    assert info.name == "PartSpec"
-    assert info.version == __version__
-
-
-def test_tools_with_honest_annotations(workspace):
-    async def calls(session):
-        return (await session.list_tools()).tools
-
-    tools = {tool.name: tool for tool in _run(workspace, calls)}
+    info, listed = _run(project, calls)
+    assert info.name == "PartSpec" and info.version == __version__
+    tools = {tool.name: tool for tool in listed}
     assert set(tools) == {
-        "partspec_validate", "partspec_build", "partspec_verify", "partspec_prepare", "partspec_read_pages",
-        "partspec_review", "partspec_batch", "partspec_circuit_check", "partspec_circuit_import", "partspec_project",
+        "partspec_jlc_check",
+        "partspec_testability_check",
+        "partspec_circuit_import",
+        "partspec_circuit_check",
+        "partspec_quote_check",
+        "partspec_prepare",
+        "partspec_read_pages",
+        "partspec_erc_drc",
+        "partspec_log_append",
+        "partspec_log_verify",
     }
-    assert tools["partspec_validate"].annotations.read_only_hint is True
-    assert tools["partspec_verify"].annotations.read_only_hint is True
-    assert tools["partspec_build"].annotations.read_only_hint is False
-    assert tools["partspec_build"].annotations.destructive_hint is False
-    assert tools["partspec_circuit_check"].annotations.read_only_hint is True
-    for name in ("partspec_prepare", "partspec_read_pages", "partspec_review", "partspec_batch", "partspec_circuit_import", "partspec_project"):
+    for name in (
+        "partspec_jlc_check",
+        "partspec_circuit_check",
+        "partspec_quote_check",
+        "partspec_erc_drc",
+        "partspec_log_verify",
+    ):
+        assert tools[name].annotations.read_only_hint is True
+    for name in (
+        "partspec_testability_check",
+        "partspec_circuit_import",
+        "partspec_prepare",
+        "partspec_read_pages",
+        "partspec_log_append",
+    ):
         assert tools[name].annotations.read_only_hint is False
         assert tools[name].annotations.destructive_hint is False
-        assert tools[name].annotations.idempotent_hint is False
 
 
-def test_validate_concise_and_detailed(workspace):
+def test_order_checks_and_log_round_trip(project):
     async def calls(session):
-        concise = await session.call_tool("partspec_validate", {"spec_path": "lm358.json"})
-        detailed = await session.call_tool(
-            "partspec_validate", {"spec_path": "lm358.json", "response_format": "detailed"}
+        jlc = await session.call_tool(
+            "partspec_jlc_check", {"bom_path": "jlc/bom.csv", "cpl_path": "jlc/cpl.csv", "netlist_path": "board.net"}
         )
-        return _payload(concise), _payload(detailed)
-
-    concise, detailed = _run(workspace, calls)
-    assert concise["passed"] is True and concise["failed"] == [] and "findings" not in concise
-    assert concise["warning_summary"] == {"status.inferred": 3}
-    assert len(detailed["findings"]) == 3 and detailed["findings"][0]["id"] == "status.inferred"
-
-
-def test_validate_reports_failures_with_a_fix_hint(workspace):
-    data = json.loads((workspace / "lm358.json").read_text(encoding="utf-8"))
-    data["pins"].pop()
-
-    async def calls(session):
-        return _payload(await session.call_tool("partspec_validate", {"spec": data}))
-
-    report = _run(workspace, calls)
-    assert report["passed"] is False
-    assert (
-        report["failed"][0]["id"] == "pins.count_mismatch" and "add the missing pins" in report["failed"][0]["message"]
-    )
-
-
-def test_paths_outside_the_workspace_and_bad_arguments_are_rejected_with_advice(workspace):
-    async def calls(session):
-        outside = await session.call_tool("partspec_validate", {"spec_path": "/etc/passwd"})
-        neither = await session.call_tool("partspec_validate", {})
-        missing = await session.call_tool("partspec_validate", {"spec_path": "nope.json"})
-        build_out = await session.call_tool("partspec_build", {"spec_path": "lm358.json", "out_dir": "/tmp/elsewhere"})
-        return [item.content[0].text for item in (outside, neither, missing, build_out)], [
-            item.is_error for item in (outside, neither, missing, build_out)
-        ]
-
-    texts, errors = _run(workspace, calls)
-    assert all(errors)
-    assert "outside the workspace" in texts[0] and "use a path inside it" in texts[0]
-    assert "exactly one of spec_path" in texts[1]
-    assert "does not exist" in texts[2]
-    assert "outside the workspace" in texts[3]
-    assert not Path("/tmp/elsewhere").exists()
-
-
-def test_build_then_verify_round_trip(workspace):
-    async def calls(session):
-        built = _payload(
-            await session.call_tool(
-                "partspec_build", {"spec_path": "lm358.json", "out_dir": "out", "check_kicad": HAS_KICAD}
-            )
+        test = await session.call_tool(
+            "partspec_testability_check",
+            {"config_path": "testability.json", "netlist_path": "board.net", "sheet_out": "sheet.json"},
         )
-        verified = _payload(
-            await session.call_tool(
-                "partspec_verify",
-                {
-                    "spec_path": "lm358.json",
-                    "symbol_path": "out/LM358DR.kicad_sym",
-                    "footprint_path": "out/partspec.pretty/SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod",
-                    "check_kicad": HAS_KICAD,
-                },
-            )
+        appended = await session.call_tool(
+            "partspec_log_append",
+            {
+                "kind": "observation",
+                "log_path": "engineering-log.jsonl",
+                "fields": {"target_line": 2, "unit": "revA-#2", "measured": {"rail_3v3_v": 3.3}},
+            },
         )
-        return built, verified
+        verified = await session.call_tool("partspec_log_verify", {"log_path": "engineering-log.jsonl"})
+        erc = await session.call_tool("partspec_erc_drc", {"pcb_path": "board.net"})
+        return [_payload(item) for item in (jlc, test, appended, verified, erc)]
 
-    built, verified = _run(workspace, calls)
-    assert built["passed"] is True
-    assert sorted(Path(f).name for f in built["files"]) == ["LM358DR.kicad_sym", "SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod"]
-    assert verified["passed"] is True and verified["failures"] == 0
+    jlc, test, appended, verified, erc = _run(project, calls)
+    assert jlc["passed"] and jlc["summary"]["placements"] == 8
+    assert test["passed"] and (project / "sheet.json").is_file()
+    assert appended["appended"] and appended["line"] == 4
+    assert verified["status"] == "pass" and verified["lines"] == 4
+    assert erc["status"] in ("not_run", "fail")  # never pass on a non-board file
 
 
-def test_verify_catches_a_file_that_disagrees_with_the_spec(workspace):
+def test_paths_outside_the_workspace_and_bad_arguments_are_rejected(project):
     async def calls(session):
-        await session.call_tool("partspec_build", {"spec_path": "lm358.json", "out_dir": "out", "check_kicad": False})
-        text = (workspace / "out" / "LM358DR.kicad_sym").read_text(encoding="utf-8")
-        (workspace / "out" / "LM358DR.kicad_sym").write_text(
-            text.replace('(number "3"', '(number "30"'), encoding="utf-8"
-        )
-        return _payload(
-            await session.call_tool(
-                "partspec_verify",
-                {"spec_path": "lm358.json", "symbol_path": "out/LM358DR.kicad_sym", "check_kicad": False},
-            )
-        )
+        outside = await session.call_tool("partspec_log_verify", {"log_path": "/etc/passwd"})
+        neither = await session.call_tool("partspec_circuit_check", {})
+        missing = await session.call_tool("partspec_jlc_check", {"bom_path": "nope.csv", "cpl_path": "jlc/cpl.csv"})
+        return [(item.is_error, item.content[0].text) for item in (outside, neither, missing)]
 
-    report = _run(workspace, calls)
-    assert report["passed"] is False
-    assert {item["id"] for item in report["failed"]} >= {"symbol.pin_missing", "symbol.pin_extra"}
-
-
-def test_verify_with_no_files_says_what_to_pass(workspace):
-    async def calls(session):
-        return _payload(await session.call_tool("partspec_verify", {"spec_path": "lm358.json", "check_kicad": False}))
-
-    report = _run(workspace, calls)
-    assert report["passed"] is False and "pass a symbol file" in report["failed"][0]["message"]
+    (e1, outside), (e2, neither), (e3, missing) = _run(project, calls)
+    assert e1 and e2 and e3
+    assert "outside the workspace" in outside
+    assert "exactly one of circuit_path" in neither
+    assert "does not exist" in missing
