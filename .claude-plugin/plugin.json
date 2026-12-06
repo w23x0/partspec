@@ -1,7 +1,7 @@
 {
   "name": "kicad-partspec",
   "version": "0.0.1",
-  "description": "Deliver traceable electronics project bundles: datasheet evidence, attributed review, KiCad parts, circuit requirements, BOM and library tables.",
+  "description": "Deterministic KiCad + JLCPCB checks: BOM/CPL/netlist before ordering, test points and bring-up sheets, datasheet quotes, physical-pin circuit checks, ERC/DRC and an append-only engineering log.",
   "license": "MIT",
   "author": {
     "name": "W23x"

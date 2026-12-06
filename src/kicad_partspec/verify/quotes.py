@@ -1,7 +1,9 @@
-"""Source-layer check: every quoted string must appear on its cited datasheet page.
+"""Source check: a quoted datasheet string must be printed on its cited PDF page.
 
-This re-reads the datasheet instead of trusting the spec.  It shells out to
-``pdftotext -layout`` (poppler) and compares whitespace-collapsed text.
+The PDF is re-read with ``pdftotext -layout`` (poppler) and compared after
+collapsing whitespace.  Any JSON object carrying ``{"page": int, "quote": str}``
+is a citation, wherever it sits in the document: a pin table's ``source``, a
+decision's ``source_ref`` in ``engineering-log.jsonl``, or a hand-written list.
 """
 
 from __future__ import annotations
@@ -9,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from kicad_partspec.findings import FAIL, Finding
+from kicad_partspec.findings import FAIL, NOT_RUN, Finding, overall_status
 
 _WHITESPACE = re.compile(r"\s+")
+_MAX_HINT_GAP = 8  # other tokens allowed between the quoted ones when suggesting a fix
 
 
 def normalize(text: str) -> str:
@@ -52,93 +56,16 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def find_datasheet(sha256: str, directory: Path) -> Path | None:
-    """Locate the PDF in ``directory`` whose SHA-256 matches the spec's pin."""
-    for candidate in sorted(directory.glob("*.pdf")):
-        if sha256_of(candidate) == sha256:
-            return candidate
-    return None
-
-
-_DOCUMENT_NUMBER = re.compile(r"\b([A-Z]{2,}\d+[A-Z]*)\b")
-
-
-def document_number(revision: str) -> str | None:
-    """The literature number a revision string opens with (`SLOS068AB (Rev. AB, October 2024)`).
-
-    Returns None when the sheet carries no such number (the RP2040 datasheet names a build
-    date), which is also when no rebuild fallback is admissible.
-    """
-    match = _DOCUMENT_NUMBER.search(revision)
-    return match.group(1) if match else None
-
-
-def first_page(pdf: Path) -> str:
-    try:
-        result = subprocess.run(
-            ["pdftotext", "-layout", "-f", "1", "-l", "1", str(pdf), "-"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("pdftotext was not found on PATH (install poppler-utils)") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"pdftotext timed out on {pdf}") from exc
-    if result.returncode != 0:
-        raise RuntimeError(f"pdftotext failed on {pdf}: {result.stderr.strip()}")
-    return result.stdout
-
-
-def find_datasheet_rebuilt(revision: str, directory: Path) -> Path | None:
-    """The same document rebuilt by the vendor: a fresh PDF, a different SHA-256.
-
-    TI re-issues a datasheet as a new file that keeps its literature number and the
-    ``REVISED <date>`` line printed on page 1 — the lm358 gold cites ``SLOS068AB (Rev. AB,
-    October 2024)`` and the current file is still exactly that revision, rebuilt. Only a
-    hash miss may reach this, and the answer means "the same document", never "the same
-    file": callers must say so wherever they used it.
-    """
-    number = document_number(revision)
-    if number is None:
-        return None
-    for candidate in sorted(directory.glob("*.pdf")):
-        try:
-            if number in first_page(candidate):
-                return candidate
-        except RuntimeError:
-            continue
-    return None
-
-
-def resolve_datasheet(sheet: dict[str, Any], directory: Path) -> tuple[Path | None, str]:
-    """(pdf, mode) for a datasheet block, mode in ``sha`` / ``rebuilt`` / ``missing``.
-
-    ``sha`` is the verified match; ``rebuilt`` is the same-revision fallback above and keeps
-    every caller honest by its name; ``missing`` is neither.
-    """
-    pdf = find_datasheet(sheet.get("sha256", ""), directory)
-    if pdf is not None:
-        return pdf, "sha"
-    pdf = find_datasheet_rebuilt(sheet.get("revision", ""), directory)
-    return (pdf, "rebuilt") if pdf is not None else (None, "missing")
-
-
-def _sources(data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    found: list[tuple[str, dict[str, Any]]] = []
-    for index, pin in enumerate(data.get("pins") or []):
-        if isinstance(pin, dict) and isinstance(pin.get("source"), dict):
-            found.append((f"pins[{index}].source", pin["source"]))
-    dims = (data.get("package") or {}).get("dimensions") or {}
-    for name, dim in dims.items():
-        if isinstance(dim, dict) and isinstance(dim.get("source"), dict):
-            found.append((f"package.dimensions.{name}.source", dim["source"]))
-    return found
-
-
-_MAX_HINT_GAP = 8  # other tokens allowed between the quoted ones when suggesting a fix
+def citations(data: Any, path: str = "") -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every object holding both ``page`` and ``quote``, with its JSON path, in document order."""
+    if isinstance(data, dict):
+        if "page" in data and "quote" in data:
+            yield path, data
+        for key, value in data.items():
+            yield from citations(value, f"{path}.{key}" if path else str(key))
+    elif isinstance(data, list):
+        for index, value in enumerate(data):
+            yield from citations(value, f"{path}[{index}]")
 
 
 def suggest_quote(quote: str, page: str) -> str | None:
@@ -166,20 +93,49 @@ def suggest_quote(quote: str, page: str) -> str | None:
     return " ".join(best)
 
 
-def check_quotes(data: dict[str, Any], pages: list[str]) -> list[Finding]:
-    """Compare every source quote with the text of its cited page."""
+def check_quotes(data: Any, pages: list[str], *, pdf_sha256: str | None = None) -> tuple[list[Finding], int, int]:
+    """Compare every citation with the text of its page; return (findings, checked, matched).
+
+    A citation that carries its own ``sha256`` different from ``pdf_sha256`` belongs to another
+    PDF: it is reported ``not_run``, never matched against this one.
+    """
     normalized: dict[int, str] = {}
     findings: list[Finding] = []
-    for path, source in _sources(data):
+    checked = matched = 0
+    for path, source in citations(data):
         page, quote = source.get("page"), source.get("quote")
-        if not isinstance(page, int) or not isinstance(quote, str) or not quote.strip():
-            continue  # structural / provenance checks already report these
+        if isinstance(page, bool) or not isinstance(page, int) or not isinstance(quote, str) or not quote.strip():
+            findings.append(
+                Finding(
+                    "quote.invalid",
+                    FAIL,
+                    f"{path} needs an integer page and a non-empty quote.",
+                    path=path,
+                    actual={"page": page, "quote": quote},
+                )
+            )
+            continue
+        cited = source.get("sha256")
+        if pdf_sha256 is not None and isinstance(cited, str) and cited.lower() != pdf_sha256:
+            findings.append(
+                Finding(
+                    "quote.other_pdf",
+                    NOT_RUN,
+                    f"{path} cites a PDF with SHA-256 {cited}; check it against that file.",
+                    path=path,
+                    expected=cited,
+                    actual=pdf_sha256,
+                )
+            )
+            continue
+        checked += 1
         if not 1 <= page <= len(pages):
             findings.append(
                 Finding(
-                    "prov.page_out_of_range",
+                    "quote.page_out_of_range",
                     FAIL,
-                    f"{path}.page {page} is outside the datasheet (1..{len(pages)}); cite the page the quote is on.",
+                    f"{path}.page {page} is outside the PDF (1..{len(pages)}); cite the PDF page index "
+                    "the quote is printed on.",
                     path=f"{path}.page",
                     expected=f"1..{len(pages)}",
                     actual=page,
@@ -187,21 +143,65 @@ def check_quotes(data: dict[str, Any], pages: list[str]) -> list[Finding]:
             )
             continue
         text = normalized.setdefault(page, normalize(pages[page - 1]))
-        if normalize(quote) not in text:
-            hint = suggest_quote(quote, text)
-            advice = (
-                f" The page prints these tokens as {hint!r}; quote exactly that."
-                if hint
-                else " Copy the text exactly as printed by `pdftotext -layout`, or check the page number."
+        if normalize(quote) in text:
+            matched += 1
+            continue
+        hint = suggest_quote(quote, text)
+        advice = (
+            f" The page prints these tokens as {hint!r}; quote exactly that."
+            if hint
+            else " Copy the text exactly as printed by `pdftotext -layout`, or check the page number."
+        )
+        findings.append(
+            Finding(
+                "quote.not_found",
+                FAIL,
+                f"{path}.quote does not appear on PDF page {page}." + advice,
+                path=f"{path}.quote",
+                expected=hint,
+                actual=quote,
             )
-            findings.append(
-                Finding(
-                    "prov.quote_not_found",
-                    FAIL,
-                    f"{path}.quote does not appear on datasheet page {page}." + advice,
-                    path=f"{path}.quote",
-                    expected=hint,
-                    actual=quote,
-                )
+        )
+    return findings, checked, matched
+
+
+def quote_check(data: Any, pdf: Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
+    """Run the source check of every citation in ``data`` against ``pdf``."""
+    findings: list[Finding] = []
+    report: dict[str, Any] = {"schema": "partspec.quote-check/v1", "pdf": str(pdf), "checked": 0, "matched": 0}
+    try:
+        digest = sha256_of(pdf)
+    except OSError as exc:
+        findings.append(Finding("quote.pdf_unreadable", FAIL, f"cannot read {pdf}: {exc}"))
+        return _finish(report, findings, ran=False)
+    report["sha256"] = digest
+    if expected_sha256 is not None and expected_sha256.lower() != digest:
+        findings.append(
+            Finding(
+                "quote.sha256_mismatch",
+                FAIL,
+                f"the PDF's SHA-256 is {digest}, not {expected_sha256}; use the PDF the quotes were taken from.",
+                expected=expected_sha256,
+                actual=digest,
             )
-    return findings
+        )
+        return _finish(report, findings, ran=False)
+    try:
+        pages = page_texts(pdf)
+    except RuntimeError as exc:
+        findings.append(Finding("quote.unavailable", NOT_RUN, f"{exc}; no quote was checked."))
+        return _finish(report, findings, ran=False)
+    report["page_count"] = len(pages)
+    found, report["checked"], report["matched"] = check_quotes(data, pages, pdf_sha256=digest)
+    findings.extend(found)
+    if not report["checked"] and not findings:
+        findings.append(Finding("quote.none", NOT_RUN, "the document holds no {page, quote} citation to check."))
+        return _finish(report, findings, ran=False)
+    return _finish(report, findings, ran=True)
+
+
+def _finish(report: dict[str, Any], findings: list[Finding], *, ran: bool) -> dict[str, Any]:
+    report["status"] = overall_status(findings, ran=ran)
+    report["passed"] = report["status"] in ("pass", "warn")
+    report["findings"] = [item.to_dict() for item in findings]
+    return report

@@ -1,8 +1,8 @@
 {
   "schema": "partspec.circuit-import/v1",
-  "netlist_path": "examples/circuit.net",
+  "netlist_path": "circuit.net",
   "bindings": {
-    "U1": {"spec_path": "skills/partspec/example.json", "expected_footprint": "Example:XMPL-4"},
+    "U1": {"pins_path": "pins/xmpl-4.json", "expected_footprint": "Example:XMPL-4"},
     "R1": {"kind": "resistor"},
     "C1": {"kind": "capacitor", "tolerance": 0.2, "rated_voltage_v": 16},
     "C2": {"kind": "capacitor", "tolerance": 0.2, "rated_voltage_v": 16}

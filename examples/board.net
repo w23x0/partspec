@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Example board for jlc-check and testability-check: a USB-powered 3.3 V LDO with a status LED and a UART header.
+     It has not been fabricated or measured; check every LCSC part number before ordering anything. -->
+<export version="E">
+  <components>
+    <comp ref="J1"><value>USB_C_Receptacle_PowerOnly</value><footprint>Connector_USB:USB_C_Receptacle_GCT_USB4125-xx-x-0190_6P_TopMnt_Horizontal</footprint></comp>
+    <comp ref="U1"><value>XC6206P332MR</value><footprint>Package_TO_SOT_SMD:SOT-23-3</footprint><fields><field name="LCSC">C5446</field></fields></comp>
+    <comp ref="C1"><value>1uF</value><footprint>Capacitor_SMD:C_0603_1608Metric</footprint></comp>
+    <comp ref="C2"><value>10uF</value><footprint>Capacitor_SMD:C_0805_2012Metric</footprint></comp>
+    <comp ref="C3"><value>10uF</value><footprint>Capacitor_SMD:C_0805_2012Metric</footprint><property name="dnp"/></comp>
+    <comp ref="R1"><value>1k</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>
+    <comp ref="R3"><value>10k</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>
+    <comp ref="R5"><value>0R</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>
+    <comp ref="D1"><value>RED</value><footprint>LED_SMD:LED_0805_2012Metric</footprint></comp>
+    <comp ref="J2"><value>Conn_01x04</value><footprint>Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical</footprint></comp>
+    <comp ref="TP1"><value>GND</value><footprint>TestPoint:TestPoint_Pad_D1.0mm</footprint><property name="exclude_from_bom"/></comp>
+    <comp ref="TP2"><value>VBUS</value><footprint>TestPoint:TestPoint_Pad_D1.0mm</footprint><property name="exclude_from_bom"/></comp>
+    <comp ref="TP3"><value>3V3</value><footprint>TestPoint:TestPoint_Pad_D1.0mm</footprint><property name="exclude_from_bom"/></comp>
+    <comp ref="TP4"><value>TX</value><footprint>TestPoint:TestPoint_Pad_D1.0mm</footprint><property name="exclude_from_bom"/></comp>
+  </components>
+  <nets>
+    <net code="1" name="VBUS"><node ref="J1" pin="1"/><node ref="U1" pin="3"/><node ref="C1" pin="1"/><node ref="TP2" pin="1"/></net>
+    <net code="2" name="GND"><node ref="J1" pin="2"/><node ref="U1" pin="1"/><node ref="C1" pin="2"/><node ref="C2" pin="2"/><node ref="C3" pin="2"/><node ref="D1" pin="1"/><node ref="J2" pin="4"/><node ref="TP1" pin="1"/></net>
+    <net code="3" name="+3V3_LDO"><node ref="U1" pin="2"/><node ref="C2" pin="1"/><node ref="R5" pin="1"/></net>
+    <net code="4" name="+3V3"><node ref="R5" pin="2"/><node ref="C3" pin="1"/><node ref="R1" pin="1"/><node ref="R3" pin="1"/><node ref="J2" pin="1"/><node ref="TP3" pin="1"/></net>
+    <net code="5" name="LED_A"><node ref="R1" pin="2"/><node ref="D1" pin="2"/></net>
+    <net code="6" name="UART_TX"><node ref="R3" pin="2"/><node ref="J2" pin="2"/><node ref="TP4" pin="1"/></net>
+    <net code="7" name="UART_RX"><node ref="J2" pin="3"/></net>
+  </nets>
+</export>

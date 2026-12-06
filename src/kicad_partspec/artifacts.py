@@ -1,7 +1,8 @@
-"""Publish a complete, new artifact directory without overwriting earlier work."""
+"""Strict JSON reading, content hashes and new output directories that never overwrite earlier work."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import tempfile
@@ -32,7 +33,9 @@ def _reject_constant(text: str) -> Any:
 
 
 def parse_json(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_reject_constant)
+    return json.loads(
+        text, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_reject_constant
+    )
 
 
 def read_json(path: Path) -> Any:
@@ -42,18 +45,10 @@ def read_json(path: Path) -> Any:
         raise ValueError(f"{path}: {exc}") from exc
 
 
-def relocate_paths(data: Any, source: Path, destination: Path) -> Any:
-    """Rebase generated absolute paths when publishing a staged bundle."""
-    if isinstance(data, str):
-        prefix = str(source) + "/"
-        if data == str(source):
-            return str(destination)
-        return str(destination) + "/" + data[len(prefix):] if data.startswith(prefix) else data
-    if isinstance(data, list):
-        return [relocate_paths(item, source, destination) for item in data]
-    if isinstance(data, dict):
-        return {key: relocate_paths(value, source, destination) for key, value in data.items()}
-    return data
+def content_hash(data: Any) -> str:
+    """SHA-256 of a JSON value in canonical form (sorted keys, no whitespace)."""
+    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def write_json(path: Path, data: Any) -> None:
