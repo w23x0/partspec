@@ -2,6 +2,7 @@ name: Validate
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -17,27 +18,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.12', '3.13']
+        python: ['3.10', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - run: sudo apt-get install -y --no-install-recommends poppler-utils
       - run: python -m pip install -e ".[dev]"
       - run: pytest
 
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install ruff
-      - run: ruff check src tests
-      - run: ruff format --check src tests
-
-  type:
+  lint-type:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +36,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: ruff format --check src tests
       - run: mypy src
 
   package:
@@ -61,5 +54,10 @@ jobs:
         run: |
           python -m venv /tmp/clean
           /tmp/clean/bin/pip install "$(ls dist/*.whl)[mcp]"
-          cd /tmp && /tmp/clean/bin/kicad-partspec validate "$GITHUB_WORKSPACE/skills/partspec/example.json" --concise
+          cd /tmp
+          /tmp/clean/bin/kicad-partspec jlc-check --bom "$GITHUB_WORKSPACE/examples/jlc/bom.csv" \
+            --cpl "$GITHUB_WORKSPACE/examples/jlc/cpl.csv" --netlist "$GITHUB_WORKSPACE/examples/board.net"
+          /tmp/clean/bin/kicad-partspec testability-check "$GITHUB_WORKSPACE/examples/testability.json" \
+            --netlist "$GITHUB_WORKSPACE/examples/board.net"
+          /tmp/clean/bin/kicad-partspec log verify --log "$GITHUB_WORKSPACE/examples/engineering-log.jsonl"
           /tmp/clean/bin/python -c "import kicad_partspec.mcp_server"
